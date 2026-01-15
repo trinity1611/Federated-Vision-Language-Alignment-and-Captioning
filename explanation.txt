@@ -1,0 +1,84 @@
+# Project Explanation Report
+
+## 1. File Descriptions
+
+### **1.1 CLIP.ipynb**
+This Jupyter Notebook implements a **Federated Learning (FL)** pipeline for fine-tuning the **CLIP (Contrastive Language-Image Pre-training)** model using a "Surgical" fine-tuning approach.
+*   **Purpose**: Simulates a federated setting with multiple clients (3 clients) and rounds (5 rounds) to fine-tune CLIP on the COCO dataset.
+*   **Key Components**:
+    *   **Configuration**: Sets device, paths, client count, and hyperparameters.
+    *   **COCODataset**: A custom PyTorch `Dataset` to load COCO images and captions.
+    *   **Surgical Model Setup**: Loads CLIP and **freezes** the heavy backbone layers while **unfreezing** specific "surgical" parameters (like `alpha` scaling factors and projection layers) to reduce communication cost and prevent catastrophic forgetting.
+    *   **Local Training**: `train_client_local` performs one epoch of training on a client's data subset using contrastive loss and "alpha" dynamic scaling.
+    *   **Evaluation**: `evaluate_recall` measures the model's performance using Recall@K metrics.
+    *   **Aggregation**: `aggregate_surgical_weights` averages the *only* the trainable parameters (surgical weights) from all clients to update the global model.
+    *   **Visualization**: Plots training loss and Recall metrics over rounds, and visualizes image-text similarity predictions.
+
+### **1.2 clip.py**
+This is the interface logic for loading and using the CLIP model.
+*   **`load()`**: The main entry point. It downloads pre-trained weights (e.g., ViT-B/32, RN50), parses the state dict, and builds the model using `build_model` from `model.py`.
+*   **`_transform()`**: Defines the standard image pre-processing pipeline (see Section 4).
+*   **`tokenize()`**: Converts raw text into a tensor of tokens using the Byte-Pair Encoding (BPE) tokenizer. Handles padding and truncation to the context length (77 tokens).
+*   **`_download()`**: Utility to fetch models from OpenAI's public URLs.
+
+### **1.3 model.py**
+Contains the core Neural Network architecture definitions for CLIP.
+*   **`CLIP` Class**: The main model class connecting the `visual` (Image Encoder) and `transformer` (Text Encoder) branches. It implements the forward pass which computes the similarity between image and text features.
+*   **`VisionTransformer`**: The image encoder architecture based on the Vision Transformer (ViT). Divides images into patches and processes them via Transformer layers.
+*   **`ModifiedResNet`**: Alternative image encoder based on ResNet-50 (not used in the notebook's default "ViT-B/32" config).
+*   **`Transformer`**: The text encoder architecture.
+*   **`CustomMultiheadAttention`**: A modified version of standard Multihead Attention.
+    *   **Surgical Modification**: It includes a searchable `alpha` parameter (`self.alpha`). When `search=True`, this parameter scales the attention output, allowing the model to tune the *magnitude* of attention without changing the pre-trained weights significantly.
+*   **`ResidualAttentionBlock`**: Represents a single layer in the Transformer, containing Attention and MLP blocks. Also includes surgical `alpha` parameters for the MLP block.
+
+### **1.4 simple_tokenizer.py**
+Implements the **Byte-Pair Encoding (BPE)** tokenizer required for CLIP.
+*   **`SimpleTokenizer`**: Handles encoding/decoding of text.
+*   **`bytes_to_unicode()`**: Maps bytes to unicode characters to handle arbitrary strings without `<UNK>` tokens.
+*   **`bpe()`**: Merges frequent character pairs iteratively to form subword tokens.
+*   **`default_bpe()`**: Loads the vocabulary file (`bpe_simple_vocab_16e6.txt.gz`) which contains the merge rules.
+
+---
+
+## 2. Evaluation Metrics
+
+The primary metric used is **Recall@K (R@K)**.
+
+*   **Definition**: Recall@K measures the proportion of relevant items found in the top-K retrieved results.
+    *   **Image-Text Retrieval**: Given an image, we rank all captions in the test set by cosine similarity. If the correct ground-truth caption is within the top K ranks, it counts as a "hit".
+*   **Metrics Used**:
+    *   **R@1**: The correct result is the very first one. (Strict accuracy).
+    *   **R@5**: The correct result is in the top 5.
+    *   **R@10**: The correct result is in the top 10.
+*   **Purpose**: These metrics assess the quality of the learned representation space. Higher Recall indicates that the model correctly places matching images and texts closer together than non-matching pairs.
+*   **Problem Type**: **Information Retrieval** / **Cross-Modal Retrieval**. Used when the goal is to find the best match from a gallery (e.g., finding the right caption for an image or vice versa).
+
+---
+
+## 3. Data Pre-processing Techniques
+
+The pre-processing is defined in `clip.py` inside the `_transform` function. It prepares raw images for the neural network.
+
+1.  **Resize (`Resize(n_px, interpolation=BICUBIC)`)**:
+    *   Resizes the smallest dimension of the image to `n_px` (e.g., 224 pixels), maintaining aspect ratio. Bicubic interpolation is used for high-quality resampling.
+2.  **Center Crop (`CenterCrop(n_px)`)**:
+    *   Crops the center `n_px x n_px` square from the resized image. This ensures a fixed input size for the model.
+3.  **Color Space Conversion (`image.convert("RGB")`)**:
+    *   Ensures the image has 3 channels (Red, Green, Blue), handling grayscale or RGBA inputs.
+4.  **ToTensor (`ToTensor()`)**:
+    *   Converts the PIL Image (integers 0-255) to a PyTorch Tensor (floats 0.0-1.0).
+5.  **Normalization (`Normalize(mean, std)`)**:
+    *   Standardizes pixel values using specific mean and standard deviation:
+        *   **Mean**: `(0.48145466, 0.4578275, 0.40821073)`
+        *   **Std**: `(0.26862954, 0.26130258, 0.27577711)`
+    *   **Purpose**: Centers the data distribution, which helps the neural network train faster and more stably.
+
+## 4. Surgical Fine-Tuning Details
+
+The code implements a **Parameter-Efficient Fine-Tuning (PEFT)** strategy called "Surgical Fine-Tuning" tailored for Federated Learning.
+
+*   **Frozen Backbone**: The vast majority of CLIP's parameters (weights in Conv layers, most Attention weights) are set to `requires_grad = False`.
+*   **Learnable Parameters**:
+    1.  **`alpha`**: Scalar scaling factors injected into Attention and MLP blocks. These are small, lightweight parameters introduced in `model.py`.
+    2.  **`visual.proj` & `text_projection`**: The final projection layers that map features to the joint multi-modal space.
+*   **Benefit**: In Federated Learning, transmitting the full moddel (hundreds of MBs) is expensive. By only training and transmitting `alpha` and projection layers, the communication overhead is drastically reduced, and it preserves the robust pre-trained knowledge of CLIP.

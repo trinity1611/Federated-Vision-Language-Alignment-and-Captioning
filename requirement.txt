@@ -1,0 +1,14 @@
+# Core Deep Learning
+torch>=2.0.0
+torchvision>=0.15.0
+
+# CLIP Specific Dependencies
+ftfy
+regex
+tqdm
+
+# Dataset & Visualization
+pycocotools
+Pillow
+matplotlib
+numpy
